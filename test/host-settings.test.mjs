@@ -42,7 +42,7 @@ function writeVolatileInPlace(holder, key, value) {
   holder[key] = value // the older line parses to the plain value
 }
 
-function makeCtx({ settings }) {
+function makeCtx({ settings, tools = { getAll() { return [] } }, patchText } = {}) {
   const routes = {}
   const disposers = []
   const ctx = {
@@ -64,9 +64,12 @@ function makeCtx({ settings }) {
     effect(fn) { return typeof fn === 'function' ? fn() : undefined },
     fs: {
       async resolve(p) { return p },
-      async readText() { throw Object.assign(new Error('not found'), { code: 'ENOENT' }) },
+      async readText() {
+        if (typeof patchText === 'string') return patchText
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' })
+      },
     },
-    tools: { schemas() { return [] } },
+    tools,
     webServer: {
       register(spec) { routes[spec.path] = spec; return () => {} },
     },
@@ -81,10 +84,14 @@ function fakeRes() {
   return res
 }
 
-async function readStatus(handler) {
+async function readStatusResponse(handler) {
   const res = fakeRes()
   await handler({}, res)
-  return JSON.parse(res.body)
+  return { status: res.code, data: JSON.parse(res.body) }
+}
+
+async function readStatus(handler) {
+  return (await readStatusResponse(handler)).data
 }
 
 test('status reports pill.enabled false without the settings service', async () => {
@@ -280,6 +287,121 @@ test('legacy host: the declarative configure() call is never reached', () => {
   })
   apply(ctx, {})
   assert.equal(configured, 0)
+})
+
+// ── registry-roots migration: getAll() (0.3.0) with schemas() fallback ─────
+//
+// 0.3.0 removes ctx.tools.schemas(); ctx.tools.getAll() becomes the read API.
+// 0.2.2-rc.5 has no getAll(), so both paths must stay live. A scope without a
+// selected root (or an unloaded root) throws TOOL_REGISTRY_UNAVAILABLE — that
+// degrades to "no tools", while any other failure must stay loud.
+
+const MCP_PATCH = [
+  '- insert:',
+  '    - id: alpha',
+  "      name: '@deepseek-ai/dsh-mcp-client'",
+  '      config:',
+  '        serverName: alpha',
+  '        transport: stdio',
+  '',
+].join('\n')
+
+const toolDefinition = (name) => ({ name })
+
+test('0.3.0 host: /status enumerates tools through getAll()', async () => {
+  const { ctx, routes } = makeCtx({
+    tools: {
+      getAll() {
+        return [toolDefinition('mcp__alpha__read'), toolDefinition('mcp__alpha__write'), toolDefinition('bash')]
+      },
+    },
+    patchText: MCP_PATCH,
+  })
+  apply(ctx, {})
+  const { status, data } = await readStatusResponse(routes['/api/mcp-pill/status'].handler)
+  assert.equal(status, 200)
+  assert.equal(data.ok, true)
+  assert.equal(data.entries.length, 1)
+  assert.equal(data.entries[0].serverName, 'alpha')
+  assert.equal(data.entries[0].connected, true)
+  assert.equal(data.entries[0].toolCount, 2)
+  assert.deepEqual(data.entries[0].tools, ['mcp__alpha__read', 'mcp__alpha__write'])
+})
+
+test('0.2.x host: /status falls back to schemas() when getAll() is absent', async () => {
+  const { ctx, routes } = makeCtx({
+    tools: { schemas() { return [toolDefinition('mcp__alpha__read')] } },
+    patchText: MCP_PATCH,
+  })
+  apply(ctx, {})
+  const { status, data } = await readStatusResponse(routes['/api/mcp-pill/status'].handler)
+  assert.equal(status, 200)
+  assert.equal(data.entries[0].connected, true)
+  assert.equal(data.entries[0].toolCount, 1)
+})
+
+test('transitional host: getAll() wins over schemas() when both exist', async () => {
+  const { ctx, routes } = makeCtx({
+    tools: {
+      getAll() { return [toolDefinition('mcp__alpha__read'), toolDefinition('mcp__alpha__write')] },
+      schemas() { return [toolDefinition('mcp__beta__read')] },
+    },
+    patchText: MCP_PATCH,
+  })
+  apply(ctx, {})
+  const data = await readStatus(routes['/api/mcp-pill/status'].handler)
+  assert.equal(data.entries[0].serverName, 'alpha')
+  assert.equal(data.entries[0].connected, true)
+  assert.equal(data.entries[0].toolCount, 2)
+})
+
+test('TOOL_REGISTRY_UNAVAILABLE degrades to zero tools without a 500', async () => {
+  const failures = [
+    Object.assign(new Error('tool registry unavailable'), { code: 'TOOL_REGISTRY_UNAVAILABLE' }),
+    Object.assign(new Error('tool registry unavailable'), { name: 'ToolRegistryUnavailableError' }),
+  ]
+  for (const failure of failures) {
+    const { ctx, routes } = makeCtx({ tools: { getAll() { throw failure } }, patchText: MCP_PATCH })
+    apply(ctx, {})
+    const { status, data } = await readStatusResponse(routes['/api/mcp-pill/status'].handler)
+    assert.equal(status, 200, String(failure))
+    assert.equal(data.ok, true)
+    assert.equal(data.entries[0].connected, false)
+    assert.equal(data.entries[0].toolCount, 0)
+  }
+})
+
+test('an unknown tool-registry failure stays loud (500), not reported as zero tools', async () => {
+  const { ctx, routes } = makeCtx({
+    tools: { getAll() { throw new Error('registry exploded') } },
+    patchText: MCP_PATCH,
+  })
+  apply(ctx, {})
+  const { status, data } = await readStatusResponse(routes['/api/mcp-pill/status'].handler)
+  assert.equal(status, 500)
+  assert.equal(data.ok, false)
+  assert.match(data.error, /registry exploded/)
+})
+
+test('PTC root exposes only run_code, so no MCP server is reported connected', async () => {
+  const { ctx, routes } = makeCtx({
+    tools: { getAll() { return [toolDefinition('run_code')] } },
+    patchText: MCP_PATCH,
+  })
+  apply(ctx, {})
+  const { status, data } = await readStatusResponse(routes['/api/mcp-pill/status'].handler)
+  assert.equal(status, 200)
+  assert.equal(data.entries[0].connected, false)
+  assert.equal(data.entries[0].toolCount, 0)
+})
+
+test('a host exposing neither read API fails loudly instead of reporting zero tools', async () => {
+  const { ctx, routes } = makeCtx({ tools: {}, patchText: MCP_PATCH })
+  apply(ctx, {})
+  const { status, data } = await readStatusResponse(routes['/api/mcp-pill/status'].handler)
+  assert.equal(status, 500)
+  assert.equal(data.ok, false)
+  assert.match(data.error, /neither getAll\(\) nor schemas\(\)/)
 })
 
 // ── source guards: the version-portable host contract ───────────────────────

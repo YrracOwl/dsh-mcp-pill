@@ -1,5 +1,7 @@
 # dsh-mcp-pill
 
+**0.2.14 · DSH 0.3.0-rc.1** — Reads MCP status through `getAll` while retaining support for older hosts. 适配新版 MCP 状态查询，保留旧版兼容路径。
+
 ## English
 
 **Portable settings transport** — the plugin now resolves its settings scope on both the `settingsScope` (≤ 0.1.5) and `configForms` (≥ 0.1.7-rc.1) hosts, so the Settings card keeps working across the rename.
